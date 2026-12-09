@@ -1,0 +1,48 @@
+name: Build Release
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      LINUX_AARCH64: aarch64-linux-gnu
+      LINUX_X86: x86_64-linux-gnu
+      MACOS_AARCH64: aarch64-macos
+      MACOS_X86: x86_64-macos
+      WINDOWS: x86_64-windows-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build ${{ env.LINUX_AARCH64 }}
+        run: zig build -Dtarget=${{ env.LINUX_AARCH64 }} -Doptimize=ReleaseFast -p zig-out/${{ env.LINUX_AARCH64 }}
+      - name: Build ${{ env.LINUX_X86 }}
+        run: zig build -Dtarget=${{ env.LINUX_X86 }} -Doptimize=ReleaseFast -p zig-out/${{ env.LINUX_X86 }}
+      - name: Build ${{ env.MACOS_AARCH64 }}
+        run: zig build -Dtarget=${{ env.MACOS_AARCH64 }} -Doptimize=ReleaseFast -p zig-out/${{ env.MACOS_AARCH64 }}
+      - name: Build ${{ env.MACOS_X86 }}
+        run: zig build -Dtarget=${{ env.MACOS_X86 }} -Doptimize=ReleaseFast -p zig-out/${{ env.MACOS_X86 }}
+      - name: Build ${{ env.WINDOWS }}
+        run: zig build -Dtarget=${{ env.WINDOWS }} -Doptimize=ReleaseFast -p zig-out/${{ env.WINDOWS }}
+      - name: Package Builds
+        if: github.ref_type == 'tag'
+        run: |
+          mkdir -p dist
+          zip -j dist/zpo-${{ github.ref_name }}-${{ env.LINUX_AARCH64 }}.zip zig-out/${{ env.LINUX_AARCH64 }}/bin/*
+          zip -j dist/zpo-${{ github.ref_name }}-${{ env.LINUX_X86 }}.zip zig-out/${{ env.LINUX_X86 }}/bin/*
+          zip -j dist/zpo-${{ github.ref_name }}-${{ env.MACOS_AARCH64 }}.zip zig-out/${{ env.MACOS_AARCH64 }}/bin/*
+          zip -j dist/zpo-${{ github.ref_name }}-${{ env.MACOS_X86 }}.zip zig-out/${{ env.MACOS_X86 }}/bin/*
+          zip -j dist/zpo-${{ github.ref_name }}-${{ env.WINDOWS }}.zip zig-out/${{ env.WINDOWS }}/bin/*
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        if: github.ref_type == 'tag'
+        with:
+          files: dist/*
+          generate_release_notes: true

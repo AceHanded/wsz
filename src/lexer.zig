@@ -1,7 +1,12 @@
 const std = @import("std");
 
-pub const TokenType = enum(u2) { SPACE, TAB, LINEFEED };
+pub const TokenType = enum(u2) {
+    SPACE,
+    TAB,
+    LINEFEED
+};
 
+/// A structure for storing information of an individual token.
 pub const Token = struct {
     type: TokenType,
     lineno: usize,
@@ -9,25 +14,27 @@ pub const Token = struct {
 
     /// Prints a formatted `Token` to stdout.
     pub fn print(self: *const Token) void {
-        std.debug.print("Token{{ .type = {}, .lineno = {d}, .idx = {d} }}\n", .{ self.type, self.lineno, self.idx });
+        std.debug.print("Token{{ .type = {s}, .lineno = {d}, .idx = {d} }}\n", .{ @tagName(self.type), self.lineno, self.idx });
     }
 };
 
+/// A structure for performing lexical analysis.
 pub const Lexer = struct {
-    text: []u8,
     allocator: std.mem.Allocator,
+    text: []const u8,
     lineno: usize,
     idx: usize,
 
-    /// Initializes a `Lexer` instance for the given source text.
-    pub fn init(text: []u8, allocator: std.mem.Allocator) Lexer {
-        return Lexer{ .text = text, .allocator = allocator, .lineno = 1, .idx = 0 };
+    /// Initializes and returns a `Lexer` instance.
+    pub fn init(allocator: std.mem.Allocator, text: []const u8) Lexer {
+        return Lexer{ .allocator = allocator, .text = text, .lineno = 1, .idx = 0 };
     }
 
-    /// Performs lexical analysis on the source text. Returns a slice of `Token` types.
+    /// Performs lexical analysis on the source text of the `Lexer` instance.
     pub fn lex(self: *Lexer) ![]Token {
         var token_type: TokenType = undefined;
         var tokens = try std.ArrayList(Token).initCapacity(self.allocator, 0);
+        errdefer tokens.deinit(self.allocator);
 
         for (self.text) |char| {
             if (char != ' ' and char != '\t' and char != '\n') continue;
