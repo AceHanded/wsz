@@ -35,11 +35,11 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           mkdir -p dist
-          zip -j dist/zpo-${{ github.ref_name }}-${{ env.LINUX_AARCH64 }}.zip zig-out/${{ env.LINUX_AARCH64 }}/bin/*
-          zip -j dist/zpo-${{ github.ref_name }}-${{ env.LINUX_X86 }}.zip zig-out/${{ env.LINUX_X86 }}/bin/*
-          zip -j dist/zpo-${{ github.ref_name }}-${{ env.MACOS_AARCH64 }}.zip zig-out/${{ env.MACOS_AARCH64 }}/bin/*
-          zip -j dist/zpo-${{ github.ref_name }}-${{ env.MACOS_X86 }}.zip zig-out/${{ env.MACOS_X86 }}/bin/*
-          zip -j dist/zpo-${{ github.ref_name }}-${{ env.WINDOWS }}.zip zig-out/${{ env.WINDOWS }}/bin/*
+          zip -j dist/wsz-${{ github.ref_name }}-${{ env.LINUX_AARCH64 }}.zip zig-out/${{ env.LINUX_AARCH64 }}/bin/*
+          zip -j dist/wsz-${{ github.ref_name }}-${{ env.LINUX_X86 }}.zip zig-out/${{ env.LINUX_X86 }}/bin/*
+          zip -j dist/wsz-${{ github.ref_name }}-${{ env.MACOS_AARCH64 }}.zip zig-out/${{ env.MACOS_AARCH64 }}/bin/*
+          zip -j dist/wsz-${{ github.ref_name }}-${{ env.MACOS_X86 }}.zip zig-out/${{ env.MACOS_X86 }}/bin/*
+          zip -j dist/wsz-${{ github.ref_name }}-${{ env.WINDOWS }}.zip zig-out/${{ env.WINDOWS }}/bin/*
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag'
