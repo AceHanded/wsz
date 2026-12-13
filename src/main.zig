@@ -5,7 +5,7 @@ const parser = wsz.parser;
 const Compiler = wsz.compiler.Compiler;
 const Vm = wsz.vm.Vm;
 
-const DebugLevel = enum {
+const DebugLevel = enum(u2) {
     ALL,
     TOKEN,
     INSTRUCTION,
@@ -18,7 +18,7 @@ fn printUsage() void {
         \\
         \\Usage: wsz <input_file> [--compile=<output_file>] [--debug=(ALL|TOKEN|INSTRUCTION|NONE)]
         \\Options:
-        \\  --compile=<output_file>               WASM output file to compile the Whitespace program into.
+        \\  --compile=<output_file>               Wasm output file to compile the Whitespace program into.
         \\  --debug=(ALL|TOKEN|INSTRUCTION|NONE)  Level of the debug prints (default: NONE).
     , .{});
 }
