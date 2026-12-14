@@ -1,5 +1,6 @@
 const std = @import("std");
 const Instruction = @import("parser.zig").Instruction;
+const BigInt = std.math.big.int.Managed;
 
 /// A structure for executing instructions.
 pub const Vm = struct {
@@ -7,28 +8,52 @@ pub const Vm = struct {
     io: std.Io,
     instructions: []const Instruction,
     ip: usize,
-    stack: std.ArrayList(i64),
-    heap: std.AutoHashMap(i64, i64),
+    stack: std.ArrayList(BigInt),
+    heap: std.AutoHashMap(isize, BigInt),
     call_stack: std.ArrayList(usize),
-    labels: std.AutoHashMap(i64, usize),
+    labels: std.StringHashMap(usize),
+
+    /// Parses the given string as a base-10 signed integer of type `std.math.big.int.Managed`.
+    fn parseBigInt(self: *Vm, buf: []const u8) !BigInt {
+        if (buf.len == 0) return error.InvalidCharacter;
+
+        var value: BigInt = try BigInt.init(self.allocator);
+        errdefer value.deinit();
+
+        var digits: []const u8 = buf;
+        var negative: bool = false;
+
+        if (digits[0] == '-') {
+            negative = true;
+            digits = digits[1..];
+        } else if (digits[0] == '+') {
+            digits = digits[1..];
+        }
+        if (digits.len == 0) return error.InvalidCharacter;
+
+        try value.setString(10, digits);
+        if (negative and !value.eqlZero()) value.negate();
+
+        return value;
+    }
 
     /// Initializes and returns a `Vm` instance.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, instructions: []const Instruction) !Vm {
-        var stack = try std.ArrayList(i64).initCapacity(allocator, 64);
+        var stack: std.ArrayList(BigInt) = .empty;
         errdefer stack.deinit(allocator);
 
-        var call_stack = try std.ArrayList(usize).initCapacity(allocator, 16);
-        errdefer call_stack.deinit(allocator);
-
-        var heap = std.AutoHashMap(i64, i64).init(allocator);
+        var heap: std.AutoHashMap(isize, BigInt) = .init(allocator);
         errdefer heap.deinit();
 
-        var labels = std.AutoHashMap(i64, usize).init(allocator);
+        var call_stack: std.ArrayList(usize) = .empty;
+        errdefer call_stack.deinit(allocator);
+
+        var labels: std.StringHashMap(usize) = .init(allocator);
         errdefer labels.deinit();
 
         for (instructions, 0..) |instruction, i| {
             switch (instruction) {
-                .LABEL => |label| try labels.put(label, i),
+                .LABEL => |label| _ = try labels.getOrPutValue(label, i),
                 else => {}
             }
         }
@@ -37,10 +62,25 @@ pub const Vm = struct {
 
     /// Deinitializes the `Vm` instance and frees all allocated memory.
     pub fn deinit(self: *Vm) void {
+        for (self.stack.items) |*value| value.deinit();
         self.stack.deinit(self.allocator);
-        self.call_stack.deinit(self.allocator);
+
+        var iterator = self.heap.valueIterator();
+        while (iterator.next()) |value| value.deinit();
         self.heap.deinit();
+
+        self.call_stack.deinit(self.allocator);
         self.labels.deinit();
+    }
+
+    /// Resets the state of the `Vm` instance and retains all allocated memory.
+    pub fn reset(self: *Vm) void {
+        for (self.stack.items) |*value| value.deinit();
+        self.stack.clearRetainingCapacity();
+
+        var iterator = self.heap.valueIterator();
+        while (iterator.next()) |value| value.deinit();
+        self.heap.clearRetainingCapacity();
     }
 
     /// Executes the instruction stream of the `Vm` instance.
@@ -49,21 +89,23 @@ pub const Vm = struct {
             const instruction: Instruction = self.instructions[self.ip];
 
             switch (instruction) {
-                .PUSH => |v| try self.stack.append(self.allocator, v),
+                .PUSH => |v| try self.stack.append(self.allocator, try v.clone()),
                 .DUP => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    try self.stack.append(self.allocator, self.stack.items[self.stack.items.len - 1]);
+                    const value: BigInt = self.stack.items[self.stack.items.len - 1];
+                    try self.stack.append(self.allocator, try value.clone());
                 },
                 .SWAP => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    std.mem.swap(i64, &self.stack.items[self.stack.items.len - 1], &self.stack.items[self.stack.items.len - 2]);
+                    std.mem.swap(BigInt, &self.stack.items[self.stack.items.len - 1], &self.stack.items[self.stack.items.len - 2]);
                 },
                 .DROP => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    _ = self.stack.pop();
+                    var value: BigInt = self.stack.pop().?;
+                    value.deinit();
                 },
                 .COPY => |v| {
                     if (v < 0) return error.StackError;
@@ -71,7 +113,8 @@ pub const Vm = struct {
                     const right_idx: usize = @as(usize, @intCast(v));
                     if (right_idx >= self.stack.items.len) return error.StackError;
 
-                    try self.stack.append(self.allocator, self.stack.items[self.stack.items.len - 1 - right_idx]);
+                    const value: BigInt = self.stack.items[self.stack.items.len - 1 - right_idx];
+                    try self.stack.append(self.allocator, try value.clone());
                 },
                 .SLIDE => |v| {
                     if (v < 0) {
@@ -82,7 +125,7 @@ pub const Vm = struct {
                     const n: usize = @as(usize, @intCast(v));
                     if (self.stack.items.len == 0 or n >= self.stack.items.len) return error.StackError;
 
-                    const top: i64 = self.stack.items[self.stack.items.len - 1];
+                    const top: BigInt = self.stack.items[self.stack.items.len - 1];
                     const start: usize = self.stack.items.len - n - 1;
 
                     @memmove(self.stack.items[start + 1..self.stack.items.len], self.stack.items[start..self.stack.items.len - 1]);
@@ -92,57 +135,107 @@ pub const Vm = struct {
                 .ADD => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const right: i64 = self.stack.pop().?;
-                    const left: i64 = self.stack.pop().?;
-                    try self.stack.append(self.allocator, left + right);
+                    var right: BigInt = self.stack.pop().?;
+                    defer right.deinit();
+
+                    var left: BigInt = self.stack.pop().?;
+                    defer left.deinit();
+
+                    var result: BigInt = try BigInt.init(self.allocator);
+                    errdefer result.deinit();
+
+                    try result.add(&left, &right);
+                    try self.stack.append(self.allocator, result);
                 },
                 .SUB => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const right: i64 = self.stack.pop().?;
-                    const left: i64 = self.stack.pop().?;
-                    try self.stack.append(self.allocator, left - right);
+                    var right: BigInt = self.stack.pop().?;
+                    defer right.deinit();
+
+                    var left: BigInt = self.stack.pop().?;
+                    defer left.deinit();
+
+                    var result: BigInt = try BigInt.init(self.allocator);
+                    errdefer result.deinit();
+
+                    try result.sub(&left, &right);
+                    try self.stack.append(self.allocator, result);
                 },
                 .MUL => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const right: i64 = self.stack.pop().?;
-                    const left: i64 = self.stack.pop().?;
-                    try self.stack.append(self.allocator, left * right);
+                    var right: BigInt = self.stack.pop().?;
+                    defer right.deinit();
+
+                    var left: BigInt = self.stack.pop().?;
+                    defer left.deinit();
+
+                    var result: BigInt = try BigInt.init(self.allocator);
+                    errdefer result.deinit();
+
+                    try result.mul(&left, &right);
+                    try self.stack.append(self.allocator, result);
                 },
                 .DIV => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const right: i64 = self.stack.pop().?;
-                    if (right == 0) return error.DivisionByZero;
+                    var remainder: BigInt = try BigInt.init(self.allocator);
+                    defer remainder.deinit();
 
-                    const left: i64 = self.stack.pop().?;
-                    try self.stack.append(self.allocator, @divTrunc(left, right));
+                    var right: BigInt = self.stack.pop().?;
+                    defer right.deinit();
+
+                    if (right.eqlZero()) return error.DivisionByZero;
+
+                    var left: BigInt = self.stack.pop().?;
+                    defer left.deinit();
+
+                    var result: BigInt = try BigInt.init(self.allocator);
+                    errdefer result.deinit();
+
+                    try result.divFloor(&remainder, &left, &right);
+                    try self.stack.append(self.allocator, result);
                 },
                 .MOD => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const right: i64 = self.stack.pop().?;
-                    if (right == 0) return error.DivisionByZero;
+                    var quotient: BigInt = try BigInt.init(self.allocator);
+                    defer quotient.deinit();
 
-                    const left: i64 = self.stack.pop().?;
-                    try self.stack.append(self.allocator, @rem(left, right));
+                    var right: BigInt = self.stack.pop().?;
+                    defer right.deinit();
+
+                    if (right.eqlZero()) return error.DivisionByZero;
+
+                    var left: BigInt = self.stack.pop().?;
+                    defer left.deinit();
+
+                    var result: BigInt = try BigInt.init(self.allocator);
+                    errdefer result.deinit();
+
+                    try quotient.divFloor(&result, &left, &right);
+                    try self.stack.append(self.allocator, result);
                 },
                 .READC => {
                     if (self.stack.items.len == 0) return error.StackError;
+
+                    const address: BigInt = self.stack.pop().?;
 
                     var buffer: [1]u8 = undefined;
                     var stdin_reader: std.Io.File.Reader = std.Io.File.stdin().reader(self.io, &buffer);
                     const reader: *std.Io.Reader = &stdin_reader.interface;
 
-                    const value: i64 = reader.takeByte() catch |err| switch (err) {
+                    const value: u8 = reader.takeByte() catch |err| switch (err) {
                         error.EndOfStream => 0,  // 0 on EOF
                         else => return err
                     };
-                    try self.heap.put(self.stack.pop().?, value);
+                    try self.heap.put(try address.toInt(isize), try BigInt.initSet(self.allocator, value));
                 },
                 .READI => {
                     if (self.stack.items.len == 0) return error.StackError;
+
+                    const address: BigInt = self.stack.pop().?;
 
                     var buffer: [20]u8 = undefined;
                     var stdin_reader: std.Io.File.Reader = std.Io.File.stdin().reader(self.io, &buffer);
@@ -150,42 +243,53 @@ pub const Vm = struct {
 
                     const line: []u8 = try reader.takeDelimiter('\n') orelse return error.InputError;
                     const slice: []const u8 = std.mem.trim(u8, line, " \r\t");
-                    const value: i64 = try std.fmt.parseInt(i64, slice, 10);
+                    const value: BigInt = try self.parseBigInt(slice);
 
-                    try self.heap.put(self.stack.pop().?, value);
+                    try self.heap.put(try address.toInt(isize), value);
                 },
                 .PRINTC => {
                     if (self.stack.items.len == 0) return error.StackError;
+
+                    const value: BigInt = self.stack.pop().?;
 
                     var buffer: [1]u8 = undefined;
                     var stdout_writer: std.Io.File.Writer = std.Io.File.stdout().writer(self.io, &buffer);
                     const writer: *std.Io.Writer = &stdout_writer.interface;
 
-                    try writer.print("{c}", .{ @as(u8, @intCast(self.stack.pop().? & 0xff)) });  // Mask value to 8 bits
+                    try writer.print("{c}", .{ @as(u8, @intCast(try value.toInt(u8) & 0xff)) });  // Mask value to 8 bits
                     try writer.flush();
                 },
                 .PRINTI => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    var buffer: [20]u8 = undefined;
+                    const value: BigInt = self.stack.pop().?;
+                    const decimal: []u8 = try value.toString(self.allocator, 10, .lower);
+                    defer self.allocator.free(decimal);
+
+                    var buffer: [64]u8 = undefined;
                     var stdout_writer: std.Io.File.Writer = std.Io.File.stdout().writer(self.io, &buffer);
                     const writer: *std.Io.Writer = &stdout_writer.interface;
-            
-                    try writer.print("{d}", .{ self.stack.pop().? });
+
+                    try writer.writeAll(decimal);
                     try writer.flush();
                 },
                 .STORE => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const value: i64 = self.stack.pop().?;
-                    const address: i64 = self.stack.pop().?;
-                    try self.heap.put(address, value);
+                    const value: BigInt = self.stack.pop().?;
+                    const address: BigInt = self.stack.pop().?;
+                    try self.heap.put(try address.toInt(isize), value);
                 },
                 .RETRIEVE => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const value: i64 = self.heap.get(self.stack.pop().?) orelse 0;  // 0 if address is not found
-                    try self.stack.append(self.allocator, value);
+                    const address: BigInt = self.stack.pop().?;
+
+                    if (self.heap.get(try address.toInt(isize))) |value| {
+                        try self.stack.append(self.allocator, try value.clone());
+                    } else {
+                        try self.stack.append(self.allocator, try BigInt.initSet(self.allocator, 0));
+                    }
                 },
                 .LABEL => {},  // No runtime op
                 .CALL => |v| {
@@ -202,7 +306,9 @@ pub const Vm = struct {
                 .JZ => |v| {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    if (self.stack.pop().? == 0) {
+                    const value: BigInt = self.stack.pop().?;
+
+                    if (value.eqlZero()) {
                         const target: usize = self.labels.get(v) orelse return error.LabelError;
                         self.ip = target;
                         continue;
@@ -211,7 +317,10 @@ pub const Vm = struct {
                 .JN => |v| {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    if (self.stack.pop().? < 0) {
+                    var value: BigInt = self.stack.pop().?;
+                    defer value.deinit();
+
+                    if (value.isPositive() == false and !value.eqlZero()) {
                         const target: usize = self.labels.get(v) orelse return error.LabelError;
                         self.ip = target;
                         continue;
@@ -226,5 +335,7 @@ pub const Vm = struct {
                 .END => break
             }
         }
+        self.ip = 0;
+        self.call_stack.clearRetainingCapacity();
     }
 };

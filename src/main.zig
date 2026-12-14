@@ -68,40 +68,30 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(contents);
 
     var lex: lexer.Lexer = lexer.Lexer.init(allocator, contents);
-    const tokens: []lexer.Token = lex.lex() catch |err| {
+
+    const tokens: []lexer.Token = lex.lex(debug_level == .ALL or debug_level == .TOKEN) catch |err| {
         return std.log.err("{s}", .{ @errorName(err) });
     };
     defer allocator.free(tokens);
 
-    if (debug_level == .ALL or debug_level == .TOKEN) {
-        for (tokens) |token| {
-            token.print();
-        }
-        std.debug.print("\n", .{});
-    }
     var parse: parser.Parser = parser.Parser.init(allocator, tokens);
-    const instructions: []parser.Instruction = parse.parse() catch |err| {
+
+    const instructions: []parser.Instruction = parse.parse(debug_level == .ALL or debug_level == .INSTRUCTION) catch |err| {
         return std.log.err("{s}", .{ @errorName(err) });
     };
     defer allocator.free(instructions);
-
-    if (debug_level == .ALL or debug_level == .INSTRUCTION) {
-        for (instructions) |instruction| {
-            instruction.print();
-        }
-        std.debug.print("\n", .{});
-    }
 
     if (interpret) {
         var vm: Vm = try Vm.init(allocator, io, instructions);
         defer vm.deinit();
 
-        vm.run() catch |err| {
+        return vm.run() catch |err| {
             return std.log.err("{s}", .{ @errorName(err) });
         };
-        return;
     }
-    var compile: Compiler = Compiler.init(allocator, instructions);
+    var compile: Compiler = try Compiler.init(allocator, instructions);
+    defer compile.deinit();
+
     const wasm_bytes: []u8 = compile.compile() catch |err| {
         return std.log.err("{s}", .{ @errorName(err) });
     };

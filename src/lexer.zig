@@ -31,25 +31,29 @@ pub const Lexer = struct {
     }
 
     /// Performs lexical analysis on the source text of the `Lexer` instance.
-    pub fn lex(self: *Lexer) ![]Token {
+    pub fn lex(self: *Lexer, debug: bool) ![]Token {
         var token_type: TokenType = undefined;
-        var tokens = try std.ArrayList(Token).initCapacity(self.allocator, 0);
+        var tokens: std.ArrayList(Token) = .empty;
         errdefer tokens.deinit(self.allocator);
 
         for (self.text) |char| {
-            if (char != ' ' and char != '\t' and char != '\n') continue;
-            
             switch (char) {
                 ' ' => token_type = .SPACE,
                 '\t' => token_type = .TAB,
-                else => {
+                '\n' => {
                     token_type = .LINEFEED;
                     self.lineno += 1;
-                }
+                },
+                else => continue
             }
-            try tokens.append(self.allocator, Token{ .type = token_type, .lineno = self.lineno, .idx = self.idx });
+            const token: Token = Token{ .type = token_type, .lineno = self.lineno, .idx = self.idx };
+            if (debug) token.print();
+
+            try tokens.append(self.allocator, token);
             self.idx += 1;
         }
+        if (debug) std.debug.print("\n", .{});
+
         return try tokens.toOwnedSlice(self.allocator);
     }
 };

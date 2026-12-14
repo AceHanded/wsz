@@ -1,5 +1,6 @@
 const std = @import("std");
 const Token = @import("lexer.zig").Token;
+const BigInt = std.math.big.int.Managed;
 
 pub const InstructionType = enum(u5) {
     PUSH,
@@ -31,12 +32,12 @@ pub const InstructionType = enum(u5) {
 /// A union for defining the instruction set.
 pub const Instruction = union(InstructionType) {
     // Stack
-    PUSH: i64,
+    PUSH: BigInt,
     DUP,
     SWAP,
     DROP,
-    COPY: i64,
-    SLIDE: i64,
+    COPY: isize,
+    SLIDE: isize,
     // Arithmetic
     ADD,
     SUB,
@@ -52,20 +53,27 @@ pub const Instruction = union(InstructionType) {
     STORE,
     RETRIEVE,
     // Flow
-    LABEL: i64,
-    CALL: i64,
-    JMP: i64,
-    JZ: i64,
-    JN: i64,
+    LABEL: []const u8,
+    CALL: []const u8,
+    JMP: []const u8,
+    JZ: []const u8,
+    JN: []const u8,
     RET,
     END,
 
     /// Prints a formatted `Instruction` to stdout.
-    pub fn print(self: *const Instruction) void {
+    pub fn print(self: *const Instruction, allocator: std.mem.Allocator) !void {
         const tag = std.meta.activeTag(self.*);
 
         switch (self.*) {
-            .PUSH, .COPY, .SLIDE, .LABEL, .CALL, .JMP, .JZ, .JN => |v| std.debug.print("{s} {d}\n", .{ @tagName(tag), v }),
+            .PUSH => |v| {
+                const decimal: []u8 = try v.toString(allocator, 10, .lower);
+                defer allocator.free(decimal);
+
+                std.debug.print("{s} {s}\n", .{ @tagName(tag), decimal });
+            },
+            .COPY, .SLIDE => |v| std.debug.print("{s} {d}\n", .{ @tagName(tag), v }),
+            .LABEL, .CALL, .JMP, .JZ, .JN => |v| std.debug.print("{s} {s}\n", .{ @tagName(tag), v }),
             else => std.debug.print("{s}\n", .{ @tagName(tag) })
         }
     }
@@ -78,29 +86,46 @@ pub const Parser = struct {
     idx: usize,
 
     /// Parses a binary label identifier.
-    fn parseLabel(self: *Parser) !i64 {
-        var value: i64 = 0;
+    fn parseLabel(self: *Parser) ![]const u8 {
+        var value: std.ArrayList(u8) = .empty;
 
         while (self.next()) |token| {
             switch (token.type) {
-                .SPACE => value = (value << 1),
-                .TAB => value = (value << 1) | 1,
-                else => break
+                .SPACE => try value.append(self.allocator, '0'),
+                .TAB => try value.append(self.allocator, '1'),
+                .LINEFEED => return try value.toOwnedSlice(self.allocator)
             }
         }
-        return value;
+        return error.UnexpectedEOF;
     }
 
     /// Parses a signed binary integer.
-    fn parseNumber(self: *Parser) !i64 {
+    fn parseNumber(self: *Parser) !BigInt {
         const sign_token: Token = self.next() orelse return error.UnexpectedEOF;
 
-        const sign: i2 = switch (sign_token.type) {
-            .SPACE => 1,
-            .TAB => -1,
-            else => return error.InvalidInstruction
+        const negative: bool = switch (sign_token.type) {
+            .SPACE => false,
+            .TAB => true,
+            .LINEFEED => return error.InvalidInstruction
         };
-        return sign * try self.parseLabel();
+        var value: BigInt = try BigInt.init(self.allocator);
+        errdefer value.deinit();
+
+        while (self.next()) |token| {
+            switch (token.type) {
+                .SPACE => try value.shiftLeft(&value, 1),
+                .TAB => {
+                    try value.shiftLeft(&value, 1);
+                    try value.addScalar(&value, 1);
+                },
+                .LINEFEED => {
+                    if (negative) value.negate();
+
+                    return value;
+                }
+            }
+        }
+        return error.UnexpectedEOF;
     }
 
     /// Parses a stack manipulation operation.
@@ -109,31 +134,34 @@ pub const Parser = struct {
 
         switch (first.type) {
             .SPACE => {
-                const num: i64 = try self.parseNumber();
-                return Instruction{ .PUSH = num };
+                return Instruction{ .PUSH = try self.parseNumber() };
             },
             .TAB => {
                 const second: Token = self.next() orelse return error.UnexpectedEOF;
 
                 switch (second.type) {
                     .SPACE => {
-                        const num: i64 = try self.parseNumber();
-                        return Instruction{ .COPY = num };
+                        var n: BigInt = try self.parseNumber();
+                        defer n.deinit();
+
+                        return Instruction{ .COPY = try n.toInt(isize) };
                     },
                     .TAB => return error.InvalidInstruction,
-                    else => {
-                        const num: i64 = try self.parseNumber();
-                        return Instruction{ .SLIDE = num };
+                    .LINEFEED => {
+                        var n: BigInt = try self.parseNumber();
+                        defer n.deinit();
+
+                        return Instruction{ .SLIDE = try n.toInt(isize) };
                     }
                 }
             },
-            else => {
+            .LINEFEED => {
                 const second: Token = self.next() orelse return error.UnexpectedEOF;
 
                 switch (second.type) {
                     .SPACE => return .DUP,
                     .TAB => return .SWAP,
-                    else => return .DROP
+                    .LINEFEED => return .DROP
                 }
             }
         }
@@ -150,7 +178,7 @@ pub const Parser = struct {
                 switch (second.type) {
                     .SPACE => return .ADD,
                     .TAB => return .SUB,
-                    else => return .MUL
+                    .LINEFEED => return .MUL
                 }
             },
             .TAB => {
@@ -159,10 +187,10 @@ pub const Parser = struct {
                 switch (second.type) {
                     .SPACE => return .DIV,
                     .TAB => return .MOD,
-                    else => return error.InvalidInstruction
+                    .LINEFEED => return error.InvalidInstruction
                 }
             },
-            else => return error.InvalidInstruction
+            .LINEFEED => return error.InvalidInstruction
         }
     }
 
@@ -177,7 +205,7 @@ pub const Parser = struct {
                 switch (second.type) {
                     .SPACE => return .PRINTC,
                     .TAB => return .PRINTI,
-                    else => return error.InvalidInstruction
+                    .LINEFEED => return error.InvalidInstruction
                 }
             },
             .TAB => {
@@ -186,10 +214,10 @@ pub const Parser = struct {
                 switch (second.type) {
                     .SPACE => return .READC,
                     .TAB => return .READI,
-                    else => return error.InvalidInstruction
+                    .LINEFEED => return error.InvalidInstruction
                 }
             },
-            else => return error.InvalidInstruction
+            .LINEFEED => return error.InvalidInstruction
         }
     }
 
@@ -200,7 +228,7 @@ pub const Parser = struct {
         switch (first.type) {
             .SPACE => return .STORE,
             .TAB => return .RETRIEVE,
-            else => return error.InvalidInstruction
+            .LINEFEED => return error.InvalidInstruction
         }
     }
 
@@ -214,16 +242,13 @@ pub const Parser = struct {
 
                 switch (second.type) {
                     .SPACE => {
-                        const label: i64 = try self.parseLabel();
-                        return Instruction{ .LABEL = label };
+                        return Instruction{ .LABEL = try self.parseLabel() };
                     },
                     .TAB => {
-                        const label: i64 = try self.parseLabel();
-                        return Instruction{ .CALL = label };
+                        return Instruction{ .CALL = try self.parseLabel() };
                     },
-                    else => {
-                        const label: i64 = try self.parseLabel();
-                        return Instruction{ .JMP = label };
+                    .LINEFEED => {
+                        return Instruction{ .JMP = try self.parseLabel() };
                     }
                 }
             },
@@ -232,23 +257,21 @@ pub const Parser = struct {
 
                 switch (second.type) {
                     .SPACE => {
-                        const label: i64 = try self.parseLabel();
-                        return Instruction{ .JZ = label };
+                        return Instruction{ .JZ = try self.parseLabel() };
                     },
                     .TAB => {
-                        const label: i64 = try self.parseLabel();
-                        return Instruction{ .JN = label };
+                        return Instruction{ .JN = try self.parseLabel() };
                     },
-                    else => return .RET
+                    .LINEFEED => return .RET
                 }
             },
-            else => {
+            .LINEFEED => {
                 const second: Token = self.next() orelse return error.UnexpectedEOF;
 
                 switch (second.type) {
                     .SPACE => return error.InvalidInstruction,
                     .TAB => return error.InvalidInstruction,
-                    else => return .END
+                    .LINEFEED => return .END
                 }
             }
         }
@@ -266,10 +289,10 @@ pub const Parser = struct {
                 switch (second.type) {
                     .SPACE => return self.parseArithmetic(),
                     .TAB => return self.parseHeap(),
-                    else => return self.parseIO()
+                    .LINEFEED => return self.parseIO()
                 }
             },
-            else => return self.parseFlow()
+            .LINEFEED => return self.parseFlow()
         }
     }
 
@@ -282,7 +305,7 @@ pub const Parser = struct {
     }
 
     /// Returns the current token without advancing the parsing index.
-    pub fn peek(self: *Parser) ?Token {
+    fn peek(self: *Parser) ?Token {
         if (self.idx >= self.tokens.len) return null;
         
         return self.tokens[self.idx];
@@ -294,14 +317,18 @@ pub const Parser = struct {
     }
 
     /// Parses the token stream of the `Parser` instance.
-    pub fn parse(self: *Parser) ![]Instruction {
-        var instructions: std.ArrayList(Instruction) = try std.ArrayList(Instruction).initCapacity(self.allocator, 0);
+    pub fn parse(self: *Parser, debug: bool) ![]Instruction {
+        var instructions: std.ArrayList(Instruction) = .empty;
         errdefer instructions.deinit(self.allocator);
 
         while (self.peek() != null) {
             const instruction: Instruction = try self.parseInstruction();
+            if (debug) try instruction.print(self.allocator);
+
             try instructions.append(self.allocator, instruction);
         }
+        if (debug) std.debug.print("\n", .{});
+
         return try instructions.toOwnedSlice(self.allocator);
     }
 };

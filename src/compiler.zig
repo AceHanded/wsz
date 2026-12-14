@@ -3,7 +3,8 @@ const Instruction = @import("parser.zig").Instruction;
 
 const HEAP_BASE: i32 = 32768;
 const CALL_STACK_BASE: i32 = 65536;
-const WASM_MAGIC: [4]u8 = .{ 0x00, 0x61, 0x73, 0x6d };
+const MEMORY_SIZE: i32 = 131072;
+const WASM_MAGIC: [4]u8 = .{ 0x00, 0x61, 0x73, 0x6D };
 const WASM_VERSION: [4]u8 = .{ 0x01, 0x00, 0x00, 0x00 };
 
 const GLOBAL_SP: u32 = 0;
@@ -16,9 +17,9 @@ const WasmOpcode = enum(u8) {
     UNREACHABLE = 0x00,
     LOOP = 0x03,
     IF = 0x04,
-    END = 0x0b,
-    BR = 0x0c,
-    RETURN = 0x0f,
+    END = 0x0B,
+    BR = 0x0C,
+    RETURN = 0x0F,
     CALL = 0x10,
     @"local.get" = 0x20,
     @"local.set" = 0x21,
@@ -34,16 +35,17 @@ const WasmOpcode = enum(u8) {
     @"i32.eq" = 0x46,
     @"i64.eqz" = 0x50,
     @"i64.lt_s" = 0x53,
-    @"i32.add" = 0x6a,
-    @"i32.sub" = 0x6b,
+    @"i32.add" = 0x6A,
+    @"i32.sub" = 0x6B,
     @"i32.shl" = 0x74,
-    @"i64.add" = 0x7c,
-    @"i64.sub" = 0x7d,
-    @"i64.mul" = 0x7e,
-    @"i64.div_s" = 0x7f,
+    @"i64.add" = 0x7C,
+    @"i64.sub" = 0x7D,
+    @"i64.mul" = 0x7E,
+    @"i64.div_s" = 0x7F,
     @"i64.rem_s" = 0x81,
-    @"i32.wrap_i64" = 0xa7,
-    @"i64.extend_i32_u" = 0xad
+    @"i32.wrap_i64" = 0xA7,
+    @"i64.extend_i32_u" = 0xAD,
+    PREFIX_FC = 0xFC
 };
 
 const WasmSection = enum(u8) {
@@ -53,7 +55,7 @@ const WasmSection = enum(u8) {
     MEMORY = 0x05,
     GLOBAL = 0x06,
     EXPORT = 0x07,
-    CODE = 0x0a
+    CODE = 0x0A
 };
 
 /// A structure for writing binary WebAssembly data.
@@ -76,7 +78,7 @@ const WasmWriter = struct {
         var remaining: u32 = value;
 
         while (true) {
-            var byte: u8 = @truncate(remaining & 0x7f);
+            var byte: u8 = @truncate(remaining & 0x7F);
             remaining >>= 7;
             if (remaining != 0) byte |= 0x80;
             
@@ -90,7 +92,7 @@ const WasmWriter = struct {
         var remaining: T = value;
 
         while (true) {
-            var byte: u8 = @truncate(@as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(remaining)) & 0x7f);
+            var byte: u8 = @truncate(@as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(remaining)) & 0x7F);
             remaining = @divFloor(remaining, 128);
 
             const done: bool = (remaining == 0 and (byte & 0x40) == 0) or (remaining == -1 and (byte & 0x40) != 0);
@@ -168,7 +170,7 @@ const WasmWriter = struct {
         try self.writeOpcode(.@"i32.add");
     }
 
-    /// Emits instructions to calculate a linear memory address relative to the CALL stack base address.
+    /// Emits instructions to calculate a linear memory address relative to the call stack base address.
     fn emitCalculateCallStackAddress(self: *WasmWriter) !void {
         try self.writeOpcode(.@"local.get");
         try self.writeU32Leb128(LOCAL_CSP);
@@ -209,330 +211,364 @@ const WasmWriter = struct {
 pub const Compiler = struct {
     allocator: std.mem.Allocator,
     instructions: []const Instruction,
+    labels: std.StringHashMap(usize),
 
     /// Initializes and returns a `Compiler` instance.
-    pub fn init(allocator: std.mem.Allocator, instructions: []const Instruction) Compiler {
-        return Compiler{ .allocator = allocator, .instructions = instructions };
+    pub fn init(allocator: std.mem.Allocator, instructions: []const Instruction) !Compiler {
+        var labels: std.StringHashMap(usize) = .init(allocator);
+        errdefer labels.deinit();
+
+        for (instructions, 0..) |instruction, i| {
+            switch (instruction) {
+                .LABEL => |label| _ = try labels.getOrPutValue(label, i),
+                else => {}
+            }
+        }
+        return Compiler{ .allocator = allocator, .instructions = instructions, .labels = labels };
+    }
+
+    /// Deinitializes the `Compiler` instance and frees all allocated memory.
+    pub fn deinit(self: *Compiler) void {
+        self.labels.deinit();
     }
 
     /// Compiles the instruction stream of the `Compiler` instance into a WebAssembly module.
     pub fn compile(self: *Compiler) ![]u8 {
-        var labels = std.AutoHashMap(i64, usize).init(self.allocator);
-        defer labels.deinit();
+        var run_buffer: std.ArrayList(u8) = .empty;
+        defer run_buffer.deinit(self.allocator);
 
-        for (self.instructions, 0..) |instruction, i| {
-            switch (instruction) {
-                .LABEL => |label| try labels.put(label, i),
-                else => {}
-            }
-        }
-        var body_buffer: std.ArrayList(u8) = .empty;
-        defer body_buffer.deinit(self.allocator);
-
-        var body_writer: WasmWriter = WasmWriter.init(self.allocator, &body_buffer);
+        var run_writer: WasmWriter = .init(self.allocator, &run_buffer);
 
         // Locals
         const locals: [5]u8 = .{
             0x02,  // 2 local groups
-            0x02, 0x7e,  // 2 locals: i64
-            0x02, 0x7f  // 2 locals: i32
+            0x02, 0x7E,  // 2 locals: i64
+            0x02, 0x7F  // 2 locals: i32
         };
-        try body_buffer.appendSlice(self.allocator, &locals);
+        try run_buffer.appendSlice(self.allocator, &locals);
 
-        try body_writer.writeOpcode(.@"i32.const");
-        try body_writer.writeSleb128(i32, 0);
+        try run_writer.writeOpcode(.@"i32.const");
+        try run_writer.writeSleb128(i32, 0);
 
-        try body_writer.writeOpcode(.@"local.set");
-        try body_writer.writeU32Leb128(LOCAL_IP);
+        try run_writer.writeOpcode(.@"local.set");
+        try run_writer.writeU32Leb128(LOCAL_IP);
 
-        try body_writer.writeOpcode(.@"i32.const");
-        try body_writer.writeSleb128(i32, 0);
+        try run_writer.writeOpcode(.@"i32.const");
+        try run_writer.writeSleb128(i32, 0);
 
-        try body_writer.writeOpcode(.@"local.set");
-        try body_writer.writeU32Leb128(LOCAL_CSP);
+        try run_writer.writeOpcode(.@"local.set");
+        try run_writer.writeU32Leb128(LOCAL_CSP);
 
-        try body_writer.writeOpcode(.LOOP);
-        try body_writer.writeByte(0x40);  // no result
+        try run_writer.writeOpcode(.LOOP);
+        try run_writer.writeByte(0x40);  // no result
 
         for (self.instructions, 0..) |instruction, i| {
-            try body_writer.writeOpcode(.@"local.get");
-            try body_writer.writeU32Leb128(LOCAL_IP);
+            try run_writer.writeOpcode(.@"local.get");
+            try run_writer.writeU32Leb128(LOCAL_IP);
 
-            try body_writer.writeOpcode(.@"i32.const");
-            try body_writer.writeSleb128(i32, @intCast(i));
+            try run_writer.writeOpcode(.@"i32.const");
+            try run_writer.writeSleb128(i32, @intCast(i));
 
-            try body_writer.writeOpcode(.@"i32.eq");
+            try run_writer.writeOpcode(.@"i32.eq");
 
-            try body_writer.writeOpcode(.IF);
-            try body_writer.writeByte(0x40);  // no result
+            try run_writer.writeOpcode(.IF);
+            try run_writer.writeByte(0x40);  // no result
 
-            try body_writer.writeOpcode(.@"i32.const");
-            try body_writer.writeSleb128(i32, @intCast(i + 1));
+            try run_writer.writeOpcode(.@"i32.const");
+            try run_writer.writeSleb128(i32, @intCast(i + 1));
 
-            try body_writer.writeOpcode(.@"local.set");
-            try body_writer.writeU32Leb128(LOCAL_IP);
+            try run_writer.writeOpcode(.@"local.set");
+            try run_writer.writeU32Leb128(LOCAL_IP);
 
             var terminate: bool = false;
 
             switch (instruction) {
                 .PUSH => |v| {
-                    try body_writer.emitCalculateStackAddress(0);
+                    try run_writer.emitCalculateStackAddress(0);
 
-                    try body_writer.writeOpcode(.@"i64.const");
-                    try body_writer.writeSleb128(i64, v);
+                    try run_writer.writeOpcode(.@"i64.const");
+                    try run_writer.writeSleb128(i64, try v.toInt(i64));
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.add", 1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.add", 1);
                 },
                 .DUP => {
-                    try body_writer.emitCalculateStackAddress(0);
-                    try body_writer.emitLoadFromStack(1);
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.add", 1);
+                    try run_writer.emitCalculateStackAddress(0);
+                    try run_writer.emitLoadFromStack(1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.add", 1);
                 },
                 .SWAP => {
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitLoadFromStack(1);
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_TMP_A);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_TMP_A);
 
-                    try body_writer.emitLoadFromStack(2);
+                    try run_writer.emitLoadFromStack(2);
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_TMP_B);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_TMP_B);
 
-                    try body_writer.emitCalculateStackAddress(2);
+                    try run_writer.emitCalculateStackAddress(2);
 
-                    try body_writer.writeOpcode(.@"local.get");
-                    try body_writer.writeU32Leb128(LOCAL_TMP_A);
+                    try run_writer.writeOpcode(.@"local.get");
+                    try run_writer.writeU32Leb128(LOCAL_TMP_A);
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitCalculateStackAddress(1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitCalculateStackAddress(1);
 
-                    try body_writer.writeOpcode(.@"local.get");
-                    try body_writer.writeU32Leb128(LOCAL_TMP_B);
+                    try run_writer.writeOpcode(.@"local.get");
+                    try run_writer.writeU32Leb128(LOCAL_TMP_B);
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
                 },
                 .DROP => {
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
                 },
                 .COPY => |v| {
                     if (v < 0) return error.StackError;
 
-                    try body_writer.emitCalculateStackAddress(0);
-                    try body_writer.emitLoadFromStack(v + 1);
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.add", 1);
+                    try run_writer.emitCalculateStackAddress(0);
+                    try run_writer.emitLoadFromStack(v + 1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.add", 1);
                 },
                 .SLIDE => |v| {
                     if (v < 0) return error.StackError;
 
-                    try body_writer.emitCalculateStackAddress(v + 1);
-                    try body_writer.emitLoadFromStack(1);
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", v);
+                    try run_writer.emitCalculateStackAddress(v + 1);
+                    try run_writer.emitLoadFromStack(1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", v);
                 },
                 .ADD => {
-                    try body_writer.emitArithmetic(.@"i64.add");
+                    try run_writer.emitArithmetic(.@"i64.add");
                 },
                 .SUB => {
-                    try body_writer.emitArithmetic(.@"i64.sub");
+                    try run_writer.emitArithmetic(.@"i64.sub");
                 },
                 .MUL => {
-                    try body_writer.emitArithmetic(.@"i64.mul");
+                    try run_writer.emitArithmetic(.@"i64.mul");
                 },
                 .DIV => {
-                    try body_writer.emitArithmetic(.@"i64.div_s");
+                    try run_writer.emitArithmetic(.@"i64.div_s");
                 },
                 .MOD => {
-                    try body_writer.emitArithmetic(.@"i64.rem_s");
+                    try run_writer.emitArithmetic(.@"i64.rem_s");
                 },
                 .READC => {
-                    try body_writer.emitLoadFromStack(1);
-                    try body_writer.emitCalculateHeapAddress();
+                    try run_writer.emitLoadFromStack(1);
+                    try run_writer.emitCalculateHeapAddress();
 
-                    try body_writer.writeOpcode(.CALL);
-                    try body_writer.writeU32Leb128(0);
+                    try run_writer.writeOpcode(.CALL);
+                    try run_writer.writeU32Leb128(0);
 
-                    try body_writer.writeOpcode(.@"i64.extend_i32_u");
+                    try run_writer.writeOpcode(.@"i64.extend_i32_u");
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
                 },
                 .READI => {
-                    try body_writer.emitLoadFromStack(1);
-                    try body_writer.emitCalculateHeapAddress();
+                    try run_writer.emitLoadFromStack(1);
+                    try run_writer.emitCalculateHeapAddress();
 
-                    try body_writer.writeOpcode(.CALL);
-                    try body_writer.writeU32Leb128(1);
+                    try run_writer.writeOpcode(.CALL);
+                    try run_writer.writeU32Leb128(1);
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
                 },
                 .PRINTC => {
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitLoadFromStack(1);
 
-                    try body_writer.writeOpcode(.@"i32.wrap_i64");
+                    try run_writer.writeOpcode(.@"i32.wrap_i64");
 
-                    try body_writer.writeOpcode(.CALL);
-                    try body_writer.writeU32Leb128(2);
+                    try run_writer.writeOpcode(.CALL);
+                    try run_writer.writeU32Leb128(2);
 
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
                 },
                 .PRINTI => {
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitLoadFromStack(1);
 
-                    try body_writer.writeOpcode(.CALL);
-                    try body_writer.writeU32Leb128(3);
+                    try run_writer.writeOpcode(.CALL);
+                    try run_writer.writeU32Leb128(3);
 
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
                 },
                 .STORE => {
-                    try body_writer.emitLoadFromStack(2);
+                    try run_writer.emitLoadFromStack(2);
 
-                    try body_writer.emitCalculateHeapAddress();
+                    try run_writer.emitCalculateHeapAddress();
 
-                    try body_writer.emitLoadFromStack(1);
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 2);
+                    try run_writer.emitLoadFromStack(1);
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 2);
                 },
                 .RETRIEVE => {
-                    try body_writer.emitCalculateStackAddress(1);
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitCalculateStackAddress(1);
+                    try run_writer.emitLoadFromStack(1);
 
-                    try body_writer.emitCalculateHeapAddress();
+                    try run_writer.emitCalculateHeapAddress();
 
-                    try body_writer.emitMemoryAccess(i64, .@"i64.load");
-                    try body_writer.emitMemoryAccess(i64, .@"i64.store");
+                    try run_writer.emitMemoryAccess(i64, .@"i64.load");
+                    try run_writer.emitMemoryAccess(i64, .@"i64.store");
                 },
                 .LABEL => {},  // No runtime op
                 .CALL => |v| {
-                    const target: usize = labels.get(v) orelse return error.LabelError;
+                    const target: usize = self.labels.get(v) orelse return error.LabelError;
 
-                    try body_writer.emitCalculateCallStackAddress();
+                    try run_writer.emitCalculateCallStackAddress();
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, @intCast(i + 1));
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, @intCast(i + 1));
 
-                    try body_writer.emitMemoryAccess(i32, .@"i32.store");
+                    try run_writer.emitMemoryAccess(i32, .@"i32.store");
 
-                    try body_writer.writeOpcode(.@"local.get");
-                    try body_writer.writeU32Leb128(LOCAL_CSP);
+                    try run_writer.writeOpcode(.@"local.get");
+                    try run_writer.writeU32Leb128(LOCAL_CSP);
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, 1);
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, 1);
 
-                    try body_writer.writeOpcode(.@"i32.add");
+                    try run_writer.writeOpcode(.@"i32.add");
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_CSP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_CSP);
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, @intCast(target));
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, @intCast(target));
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_IP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_IP);
                 },
                 .JMP => |v| {
-                    const target: usize = labels.get(v) orelse return error.LabelError;
+                    const target: usize = self.labels.get(v) orelse return error.LabelError;
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, @intCast(target));
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, @intCast(target));
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_IP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_IP);
                 },
                 .JZ => |v| {
-                    const target: usize = labels.get(v) orelse return error.LabelError;
+                    const target: usize = self.labels.get(v) orelse return error.LabelError;
 
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitLoadFromStack(1);
                     
-                    try body_writer.writeOpcode(.@"i64.eqz");
+                    try run_writer.writeOpcode(.@"i64.eqz");
 
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
 
-                    try body_writer.writeOpcode(.IF);
-                    try body_writer.writeByte(0x40);  // no result
+                    try run_writer.writeOpcode(.IF);
+                    try run_writer.writeByte(0x40);  // no result
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, @intCast(target));
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, @intCast(target));
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_IP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_IP);
 
-                    try body_writer.writeOpcode(.END);
+                    try run_writer.writeOpcode(.END);
                 },
                 .JN => |v| {
-                    const target: usize = labels.get(v) orelse return error.LabelError;
+                    const target: usize = self.labels.get(v) orelse return error.LabelError;
 
-                    try body_writer.emitLoadFromStack(1);
+                    try run_writer.emitLoadFromStack(1);
 
-                    try body_writer.writeOpcode(.@"i64.const");
-                    try body_writer.writeSleb128(i64, 0);
+                    try run_writer.writeOpcode(.@"i64.const");
+                    try run_writer.writeSleb128(i64, 0);
                     
-                    try body_writer.writeOpcode(.@"i64.lt_s");
+                    try run_writer.writeOpcode(.@"i64.lt_s");
 
-                    try body_writer.emitMoveStackPointer(.@"i32.sub", 1);
+                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
 
-                    try body_writer.writeOpcode(.IF);
-                    try body_writer.writeByte(0x40);  // no result
+                    try run_writer.writeOpcode(.IF);
+                    try run_writer.writeByte(0x40);  // no result
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, @intCast(target));
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, @intCast(target));
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_IP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_IP);
 
-                    try body_writer.writeOpcode(.END);
+                    try run_writer.writeOpcode(.END);
                 },
                 .RET => {
-                    try body_writer.writeOpcode(.@"local.get");
-                    try body_writer.writeU32Leb128(LOCAL_CSP);
+                    try run_writer.writeOpcode(.@"local.get");
+                    try run_writer.writeU32Leb128(LOCAL_CSP);
 
-                    try body_writer.writeOpcode(.@"i32.eqz");
+                    try run_writer.writeOpcode(.@"i32.eqz");
 
-                    try body_writer.writeOpcode(.IF);
-                    try body_writer.writeByte(0x40);  // no result
-                    try body_writer.writeOpcode(.UNREACHABLE);
-                    try body_writer.writeOpcode(.END);
+                    try run_writer.writeOpcode(.IF);
+                    try run_writer.writeByte(0x40);  // no result
+                    try run_writer.writeOpcode(.UNREACHABLE);
+                    try run_writer.writeOpcode(.END);
 
-                    try body_writer.writeOpcode(.@"local.get");
-                    try body_writer.writeU32Leb128(LOCAL_CSP);
+                    try run_writer.writeOpcode(.@"local.get");
+                    try run_writer.writeU32Leb128(LOCAL_CSP);
 
-                    try body_writer.writeOpcode(.@"i32.const");
-                    try body_writer.writeSleb128(i32, 1);
+                    try run_writer.writeOpcode(.@"i32.const");
+                    try run_writer.writeSleb128(i32, 1);
 
-                    try body_writer.writeOpcode(.@"i32.sub");
+                    try run_writer.writeOpcode(.@"i32.sub");
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_CSP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_CSP);
 
-                    try body_writer.emitCalculateCallStackAddress();
-                    try body_writer.emitMemoryAccess(i32, .@"i32.load");
+                    try run_writer.emitCalculateCallStackAddress();
+                    try run_writer.emitMemoryAccess(i32, .@"i32.load");
 
-                    try body_writer.writeOpcode(.@"local.set");
-                    try body_writer.writeU32Leb128(LOCAL_IP);
+                    try run_writer.writeOpcode(.@"local.set");
+                    try run_writer.writeU32Leb128(LOCAL_IP);
                 },
                 .END => terminate = true
             }
 
             if (terminate) {
-                try body_writer.writeOpcode(.RETURN);
+                try run_writer.writeOpcode(.RETURN);
             } else {
-                try body_writer.writeOpcode(.BR);
-                try body_writer.writeU32Leb128(1);
+                try run_writer.writeOpcode(.BR);
+                try run_writer.writeU32Leb128(1);
             }
-            try body_writer.writeOpcode(.END);
+            try run_writer.writeOpcode(.END);
         }
-        try body_writer.writeOpcode(.RETURN);
-        try body_writer.writeOpcode(.END);
-        try body_writer.writeOpcode(.END);
+        try run_writer.writeOpcode(.RETURN);
+        try run_writer.writeOpcode(.END);
+        try run_writer.writeOpcode(.END);
+
+        var reset_buffer: std.ArrayList(u8) = .empty;
+        defer reset_buffer.deinit(self.allocator);
+
+        var reset_writer: WasmWriter = .init(self.allocator, &reset_buffer);
+
+        try reset_writer.writeByte(0x00);  // No local groups
+
+        try reset_writer.writeOpcode(.@"i32.const");
+        try reset_writer.writeSleb128(i32, 0);
+
+        try reset_writer.writeOpcode(.@"i32.const");
+        try reset_writer.writeSleb128(i32, 0);
+
+        try reset_writer.writeOpcode(.@"i32.const");
+        try reset_writer.writeSleb128(i32, MEMORY_SIZE);
+
+        try reset_writer.writeOpcode(.PREFIX_FC);
+        try reset_writer.writeU32Leb128(11);  // memory.fill
+        try reset_writer.writeU32Leb128(0);
+
+        try reset_writer.writeOpcode(.@"i32.const");
+        try reset_writer.writeSleb128(i32, 0);
+
+        try reset_writer.writeOpcode(.@"global.set");
+        try reset_writer.writeU32Leb128(GLOBAL_SP);
+
+        try reset_writer.writeOpcode(.END);
 
         var output_buffer: std.ArrayList(u8) = .empty;
         defer output_buffer.deinit(self.allocator);
 
-        var output_writer: WasmWriter = WasmWriter.init(self.allocator, &output_buffer);
+        var output_writer: WasmWriter = .init(self.allocator, &output_buffer);
 
         // Wasm magic and version
         try output_buffer.appendSlice(self.allocator, &WASM_MAGIC);
@@ -542,10 +578,10 @@ pub const Compiler = struct {
         const type_section: [20]u8 = .{
             0x05,  // 5 types
             0x60, 0x00, 0x00,  // Type 0: () -> ()
-            0x60, 0x00, 0x01, 0x7f,  // Type 1: () -> i32
-            0x60, 0x00, 0x01, 0x7e,  // Type 2: () -> i64
-            0x60, 0x01, 0x7f, 0x00,  // Type 3: (i32) -> ()
-            0x60, 0x01, 0x7e, 0x00   // Type 4: (i64) -> ()
+            0x60, 0x00, 0x01, 0x7F,  // Type 1: () -> i32
+            0x60, 0x00, 0x01, 0x7E,  // Type 2: () -> i64
+            0x60, 0x01, 0x7F, 0x00,  // Type 3: (i32) -> ()
+            0x60, 0x01, 0x7E, 0x00   // Type 4: (i64) -> ()
         };
         try output_writer.writeSection(.TYPE, &type_section);
 
@@ -553,7 +589,7 @@ pub const Compiler = struct {
         var import_buffer: std.ArrayList(u8) = .empty;
         defer import_buffer.deinit(self.allocator);
 
-        var import_writer: WasmWriter = WasmWriter.init(self.allocator, &import_buffer);
+        var import_writer: WasmWriter = .init(self.allocator, &import_buffer);
 
         try import_writer.writeByte(0x04);  // 4 imports
 
@@ -600,8 +636,9 @@ pub const Compiler = struct {
         try output_writer.writeSection(.IMPORT, import_buffer.items);
 
         // Functions
-        const function_section: [2]u8 = .{
-            0x01,  // 1 function
+        const function_section: [3]u8 = .{
+            0x02,  // 2 functions
+            0x00,  // Type 0
             0x00  // Type 0
         };
         try output_writer.writeSection(.FUNCTION, &function_section);
@@ -617,19 +654,22 @@ pub const Compiler = struct {
         // Globals
         const global_section: [6]u8 = .{
             0x01,  // 1 global
-            0x7f,  // i32
+            0x7F,  // i32
             0x01,  // Mutable
             0x41, 0x00,  // i32.const 0
-            0x0b  // END
+            0x0B  // end
         };
         try output_writer.writeSection(.GLOBAL, &global_section);
 
         // Exports
-        const export_section: [18]u8 = .{
-            0x03,  // 3 exports
+        const export_section: [26]u8 = .{
+            0x04,  // 4 exports
 
             0x03, 'r', 'u', 'n',
             0x00, 0x04,  // Function 4
+
+            0x05, 'r', 'e', 's', 'e', 't',
+            0x00, 0x05,  // Function 5
 
             0x03, 'm', 'e', 'm',
             0x02, 0x00,  // Memory 0
@@ -642,12 +682,18 @@ pub const Compiler = struct {
         var code_buffer: std.ArrayList(u8) = .empty;
         defer code_buffer.deinit(self.allocator);
 
-        var code_writer: WasmWriter = WasmWriter.init(self.allocator, &code_buffer);
+        var code_writer: WasmWriter = .init(self.allocator, &code_buffer);
 
         // Code
-        try code_writer.writeByte(0x01);  // 1 function body
-        try code_writer.writeU32Leb128(@intCast(body_buffer.items.len));
-        try code_buffer.appendSlice(self.allocator, body_buffer.items);
+        try code_writer.writeByte(0x02);  // 2 function bodies
+
+        // run
+        try code_writer.writeU32Leb128(@intCast(run_buffer.items.len));
+        try code_buffer.appendSlice(self.allocator, run_buffer.items);
+
+        // reset
+        try code_writer.writeU32Leb128(@intCast(reset_buffer.items.len));
+        try code_buffer.appendSlice(self.allocator, reset_buffer.items);
 
         try output_writer.writeSection(.CODE, code_buffer.items);
 
