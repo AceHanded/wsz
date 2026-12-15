@@ -89,17 +89,28 @@ pub const Vm = struct {
             const instruction: Instruction = self.instructions[self.ip];
 
             switch (instruction) {
-                .PUSH => |v| try self.stack.append(self.allocator, try v.clone()),
-                .DUP => {
-                    if (self.stack.items.len == 0) return error.StackError;
+                .PUSH => |v| {
+                    var copy: BigInt = try v.clone();
+                    errdefer copy.deinit();
 
-                    const value: BigInt = self.stack.items[self.stack.items.len - 1];
-                    try self.stack.append(self.allocator, try value.clone());
+                    try self.stack.append(self.allocator, copy);
+                },
+                .DUP => {
+                    const len: usize = self.stack.items.len;
+                    if (len == 0) return error.StackError;
+
+                    const value: BigInt = self.stack.items[len - 1];
+
+                    var copy: BigInt = try value.clone();
+                    errdefer copy.deinit();
+
+                    try self.stack.append(self.allocator, copy);
                 },
                 .SWAP => {
-                    if (self.stack.items.len < 2) return error.StackError;
+                    const len: usize = self.stack.items.len;
+                    if (len < 2) return error.StackError;
 
-                    std.mem.swap(BigInt, &self.stack.items[self.stack.items.len - 1], &self.stack.items[self.stack.items.len - 2]);
+                    std.mem.swap(BigInt, &self.stack.items[len - 1], &self.stack.items[len - 2]);
                 },
                 .DROP => {
                     if (self.stack.items.len == 0) return error.StackError;
@@ -110,11 +121,16 @@ pub const Vm = struct {
                 .COPY => |v| {
                     if (v < 0) return error.StackError;
 
+                    const len: usize = self.stack.items.len;
                     const right_idx: usize = @as(usize, @intCast(v));
-                    if (right_idx >= self.stack.items.len) return error.StackError;
+                    if (right_idx >= len) return error.StackError;
 
-                    const value: BigInt = self.stack.items[self.stack.items.len - 1 - right_idx];
-                    try self.stack.append(self.allocator, try value.clone());
+                    const value: BigInt = self.stack.items[len - 1 - right_idx];
+
+                    var copy: BigInt = try value.clone();
+                    errdefer copy.deinit();
+
+                    try self.stack.append(self.allocator, copy);
                 },
                 .SLIDE => |v| {
                     if (v < 0) {
@@ -122,13 +138,14 @@ pub const Vm = struct {
                     } else if (v == 0) {
                         continue;
                     }
-                    const n: usize = @as(usize, @intCast(v));
-                    if (self.stack.items.len == 0 or n >= self.stack.items.len) return error.StackError;
+                    const n: usize = @intCast(v);
+                    const len: usize = self.stack.items.len;
+                    if (len == 0 or n >= len) return error.StackError;
 
-                    const top: BigInt = self.stack.items[self.stack.items.len - 1];
-                    const start: usize = self.stack.items.len - n - 1;
+                    const start: usize = len - n - 1;
+                    for (self.stack.items[start..len - 1]) |*value| value.deinit();
 
-                    @memmove(self.stack.items[start + 1..self.stack.items.len], self.stack.items[start..self.stack.items.len - 1]);
+                    const top: BigInt = self.stack.items[len - 1];
                     self.stack.items[start] = top;
                     self.stack.items.len -= n;
                 },
@@ -220,37 +237,62 @@ pub const Vm = struct {
                 .READC => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const address: BigInt = self.stack.pop().?;
+                    var address: BigInt = self.stack.pop().?;
+                    defer address.deinit();
 
                     var buffer: [1]u8 = undefined;
                     var stdin_reader: std.Io.File.Reader = std.Io.File.stdin().reader(self.io, &buffer);
                     const reader: *std.Io.Reader = &stdin_reader.interface;
 
                     const value: u8 = reader.takeByte() catch |err| switch (err) {
-                        error.EndOfStream => 0,  // 0 on EOF
-                        else => return err
+                        error.ReadFailed => return,
+                        error.EndOfStream => return err
                     };
-                    try self.heap.put(try address.toInt(isize), try BigInt.initSet(self.allocator, value));
+                    var new_value: BigInt = try BigInt.initSet(self.allocator, value);
+                    errdefer new_value.deinit();
+
+                    const entry = try self.heap.getOrPut(try address.toInt(isize));
+                    if (entry.found_existing) entry.value_ptr.deinit();
+
+                    entry.value_ptr.* = new_value;
                 },
                 .READI => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const address: BigInt = self.stack.pop().?;
+                    var address: BigInt = self.stack.pop().?;
+                    defer address.deinit();
 
-                    var buffer: [20]u8 = undefined;
+                    var buffer: [64]u8 = undefined;
                     var stdin_reader: std.Io.File.Reader = std.Io.File.stdin().reader(self.io, &buffer);
                     const reader: *std.Io.Reader = &stdin_reader.interface;
 
-                    const line: []u8 = try reader.takeDelimiter('\n') orelse return error.InputError;
-                    const slice: []const u8 = std.mem.trim(u8, line, " \r\t");
-                    const value: BigInt = try self.parseBigInt(slice);
+                    var line: std.ArrayList(u8) = .empty;
+                    defer line.deinit(self.allocator);
 
-                    try self.heap.put(try address.toInt(isize), value);
+                    while (true) {
+                        const byte: u8 = reader.takeByte() catch |err| switch (err) {
+                            error.ReadFailed => return,
+                            error.EndOfStream => return err
+                        };
+                        if (byte == '\n') break;
+
+                        try line.append(self.allocator, byte);
+                    }
+                    const slice: []const u8 = std.mem.trim(u8, line.items, " \r\t");
+
+                    var value: BigInt = try self.parseBigInt(slice);
+                    errdefer value.deinit();
+
+                    const entry = try self.heap.getOrPut(try address.toInt(isize));
+                    if (entry.found_existing) entry.value_ptr.deinit();
+
+                    entry.value_ptr.* = value;
                 },
                 .PRINTC => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const value: BigInt = self.stack.pop().?;
+                    var value: BigInt = self.stack.pop().?;
+                    defer value.deinit();
 
                     var buffer: [1]u8 = undefined;
                     var stdout_writer: std.Io.File.Writer = std.Io.File.stdout().writer(self.io, &buffer);
@@ -262,7 +304,9 @@ pub const Vm = struct {
                 .PRINTI => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const value: BigInt = self.stack.pop().?;
+                    var value: BigInt = self.stack.pop().?;
+                    defer value.deinit();
+
                     const decimal: []u8 = try value.toString(self.allocator, 10, .lower);
                     defer self.allocator.free(decimal);
 
@@ -276,40 +320,58 @@ pub const Vm = struct {
                 .STORE => {
                     if (self.stack.items.len < 2) return error.StackError;
 
-                    const value: BigInt = self.stack.pop().?;
-                    const address: BigInt = self.stack.pop().?;
-                    try self.heap.put(try address.toInt(isize), value);
+                    var value: BigInt = self.stack.pop().?;
+                    errdefer value.deinit();
+
+                    var address: BigInt = self.stack.pop().?;
+                    defer address.deinit();
+
+                    const entry = try self.heap.getOrPut(try address.toInt(isize));
+                    if (entry.found_existing) entry.value_ptr.deinit();
+
+                    entry.value_ptr.* = value;
                 },
                 .RETRIEVE => {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const address: BigInt = self.stack.pop().?;
+                    var address: BigInt = self.stack.pop().?;
+                    defer address.deinit();
 
                     if (self.heap.get(try address.toInt(isize))) |value| {
-                        try self.stack.append(self.allocator, try value.clone());
+                        var copy: BigInt = try value.clone();
+                        errdefer copy.deinit();
+
+                        try self.stack.append(self.allocator, copy);
                     } else {
-                        try self.stack.append(self.allocator, try BigInt.initSet(self.allocator, 0));
+                        var zero: BigInt = try BigInt.initSet(self.allocator, 0);
+                        errdefer zero.deinit();
+
+                        try self.stack.append(self.allocator, zero);
                     }
                 },
                 .LABEL => {},  // No runtime op
                 .CALL => |v| {
                     const target: usize = self.labels.get(v) orelse return error.LabelError;
+
                     try self.call_stack.append(self.allocator, self.ip);
                     self.ip = target;
                     continue;
                 },
                 .JMP => |v| {
                     const target: usize = self.labels.get(v) orelse return error.LabelError;
+
                     self.ip = target;
                     continue;
                 },
                 .JZ => |v| {
                     if (self.stack.items.len == 0) return error.StackError;
 
-                    const value: BigInt = self.stack.pop().?;
+                    var value: BigInt = self.stack.pop().?;
+                    defer value.deinit();
 
                     if (value.eqlZero()) {
                         const target: usize = self.labels.get(v) orelse return error.LabelError;
+
                         self.ip = target;
                         continue;
                     }

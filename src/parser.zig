@@ -141,17 +141,17 @@ pub const Parser = struct {
 
                 switch (second.type) {
                     .SPACE => {
-                        var n: BigInt = try self.parseNumber();
-                        defer n.deinit();
+                        var value: BigInt = try self.parseNumber();
+                        defer value.deinit();
 
-                        return Instruction{ .COPY = try n.toInt(isize) };
+                        return Instruction{ .COPY = try value.toInt(isize) };
                     },
                     .TAB => return error.InvalidInstruction,
                     .LINEFEED => {
-                        var n: BigInt = try self.parseNumber();
-                        defer n.deinit();
+                        var value: BigInt = try self.parseNumber();
+                        defer value.deinit();
 
-                        return Instruction{ .SLIDE = try n.toInt(isize) };
+                        return Instruction{ .SLIDE = try value.toInt(isize) };
                     }
                 }
             },
