@@ -21,6 +21,7 @@ const WasmOpcode = enum(u8) {
     BR = 0x0C,
     RETURN = 0x0F,
     CALL = 0x10,
+    SELECT = 0x1B,
     @"local.get" = 0x20,
     @"local.set" = 0x21,
     @"global.get" = 0x23,
@@ -34,15 +35,18 @@ const WasmOpcode = enum(u8) {
     @"i32.eqz" = 0x45,
     @"i32.eq" = 0x46,
     @"i64.eqz" = 0x50,
+    @"i64.ne" = 0x52,
     @"i64.lt_s" = 0x53,
     @"i32.add" = 0x6A,
     @"i32.sub" = 0x6B,
+    @"i32.and" = 0x71,
     @"i32.shl" = 0x74,
     @"i64.add" = 0x7C,
     @"i64.sub" = 0x7D,
     @"i64.mul" = 0x7E,
     @"i64.div_s" = 0x7F,
     @"i64.rem_s" = 0x81,
+    @"i64.xor" = 0x85,
     @"i32.wrap_i64" = 0xA7,
     @"i64.extend_i32_u" = 0xAD,
     PREFIX_FC = 0xFC
@@ -192,10 +196,87 @@ const WasmWriter = struct {
     /// Emits instructions to perform an arithmetic operation on the top two stack values.
     fn emitArithmetic(self: *WasmWriter, opcode: WasmOpcode) !void {
         try self.emitCalculateStackAddress(2);
+
         try self.emitLoadFromStack(2);
         try self.emitLoadFromStack(1);
 
         try self.writeOpcode(opcode);
+
+        try self.emitMemoryAccess(i64, .@"i64.store");
+        try self.emitMoveStackPointer(.@"i32.sub", 1);
+    }
+
+    /// Emits instructions to perform floored division or modulo on the top two stack values.
+    fn emitFlooredDivision(self: *WasmWriter, modulo: bool) !void {
+        try self.emitCalculateStackAddress(2);
+
+        try self.emitLoadFromStack(2);
+
+        try self.writeOpcode(.@"local.set");
+        try self.writeU32Leb128(LOCAL_TMP_A);
+
+        try self.emitLoadFromStack(1);
+
+        try self.writeOpcode(.@"local.set");
+        try self.writeU32Leb128(LOCAL_TMP_B);
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_A);
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_B);
+
+        if (modulo) {
+            try self.writeOpcode(.@"i64.rem_s");
+
+            try self.writeOpcode(.@"local.get");
+            try self.writeU32Leb128(LOCAL_TMP_B);
+
+            try self.writeOpcode(.@"i64.add");
+        } else {
+            try self.writeOpcode(.@"i64.div_s");
+
+            try self.writeOpcode(.@"i64.const");
+            try self.writeSleb128(i64, 1);
+
+            try self.writeOpcode(.@"i64.sub");
+        }
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_A);
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_B);
+
+        try self.writeOpcode(if (modulo) .@"i64.rem_s" else .@"i64.div_s");
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_A);
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_B);
+
+        try self.writeOpcode(.@"i64.rem_s");
+
+        try self.writeOpcode(.@"i64.const");
+        try self.writeSleb128(i64, 0);
+
+        try self.writeOpcode(.@"i64.ne");
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_A);
+
+        try self.writeOpcode(.@"local.get");
+        try self.writeU32Leb128(LOCAL_TMP_B);
+
+        try self.writeOpcode(.@"i64.xor");
+
+        try self.writeOpcode(.@"i64.const");
+        try self.writeSleb128(i64, 0);
+
+        try self.writeOpcode(.@"i64.lt_s");
+
+        try self.writeOpcode(.@"i32.and");
+        try self.writeOpcode(.SELECT);
 
         try self.emitMemoryAccess(i64, .@"i64.store");
         try self.emitMoveStackPointer(.@"i32.sub", 1);
@@ -322,9 +403,7 @@ pub const Compiler = struct {
 
                     try run_writer.emitMemoryAccess(i64, .@"i64.store");
                 },
-                .DROP => {
-                    try run_writer.emitMoveStackPointer(.@"i32.sub", 1);
-                },
+                .DROP => try run_writer.emitMoveStackPointer(.@"i32.sub", 1),
                 .COPY => |v| {
                     if (v < 0) return error.StackError;
 
@@ -341,21 +420,11 @@ pub const Compiler = struct {
                     try run_writer.emitMemoryAccess(i64, .@"i64.store");
                     try run_writer.emitMoveStackPointer(.@"i32.sub", v);
                 },
-                .ADD => {
-                    try run_writer.emitArithmetic(.@"i64.add");
-                },
-                .SUB => {
-                    try run_writer.emitArithmetic(.@"i64.sub");
-                },
-                .MUL => {
-                    try run_writer.emitArithmetic(.@"i64.mul");
-                },
-                .DIV => {
-                    try run_writer.emitArithmetic(.@"i64.div_s");
-                },
-                .MOD => {
-                    try run_writer.emitArithmetic(.@"i64.rem_s");
-                },
+                .ADD => try run_writer.emitArithmetic(.@"i64.add"),
+                .SUB => try run_writer.emitArithmetic(.@"i64.sub"),
+                .MUL => try run_writer.emitArithmetic(.@"i64.mul"),
+                .DIV => try run_writer.emitFlooredDivision(false),
+                .MOD => try run_writer.emitFlooredDivision(true),
                 .READC => {
                     try run_writer.emitLoadFromStack(1);
                     try run_writer.emitCalculateHeapAddress();
@@ -398,17 +467,15 @@ pub const Compiler = struct {
                 },
                 .STORE => {
                     try run_writer.emitLoadFromStack(2);
-
                     try run_writer.emitCalculateHeapAddress();
-
                     try run_writer.emitLoadFromStack(1);
+
                     try run_writer.emitMemoryAccess(i64, .@"i64.store");
                     try run_writer.emitMoveStackPointer(.@"i32.sub", 2);
                 },
                 .RETRIEVE => {
                     try run_writer.emitCalculateStackAddress(1);
                     try run_writer.emitLoadFromStack(1);
-
                     try run_writer.emitCalculateHeapAddress();
 
                     try run_writer.emitMemoryAccess(i64, .@"i64.load");
@@ -675,7 +742,7 @@ pub const Compiler = struct {
             0x02, 0x00,  // Memory 0
 
             0x02, 's', 'p',
-            0x03, 0x00,  // Global 0
+            0x03, 0x00  // Global 0
         };
         try output_writer.writeSection(.EXPORT, &export_section);
 
